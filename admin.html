@@ -1,0 +1,612 @@
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>實驗室後台管理系統 (Admin Dashboard)</title>
+    
+    <!-- 0. Global Error Handler -->
+    <script>
+        window.onerror = function(msg, url, lineNo, columnNo, error) {
+            console.error('Global Error:', msg, error);
+            if (msg.indexOf("Script error") > -1) return true;
+            return false;
+        };
+    </script>
+
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script crossorigin src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+    <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+    <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+    
+    <!-- 1. Sync Fallback Logic -->
+    <script>
+        window.isLocal = true;
+        window.appId = 'default-app-id';
+        
+        window.enableLocalMode = () => {
+            console.log("Initializing Local Mode...");
+            window.isLocal = true;
+            const getLocal = (key) => {
+                try { return JSON.parse(localStorage.getItem('smsmp_' + key) || '[]'); } catch (e) { return []; }
+            };
+            const setLocal = (key, data) => localStorage.setItem('smsmp_' + key, JSON.stringify(data));
+
+            window.signInAuth = async () => true; 
+            window.dbOps = {
+                signIn: async () => true,
+                onAuth: (cb) => { setTimeout(() => cb({ uid: 'local-admin', email: 'admin@local' }), 50); return () => {}; },
+                fetch: async (colName, limitCount = 20) => {
+                    const data = getLocal(colName);
+                    // Sort desc and limit
+                    data.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+                    return data.slice(0, limitCount);
+                },
+                add: async (colName, data) => {
+                    const list = getLocal(colName);
+                    const newItem = { ...data, id: 'loc_' + Date.now(), createdAt: Date.now() };
+                    list.unshift(newItem); // Add to top
+                    setLocal(colName, list);
+                    return newItem;
+                },
+                update: async (colName, id, data) => {
+                    const list = getLocal(colName);
+                    const idx = list.findIndex(i => i.id === id);
+                    if (idx !== -1) {
+                        list[idx] = { ...list[idx], ...data };
+                        setLocal(colName, list);
+                    }
+                },
+                delete: async (colName, id) => {
+                    const list = getLocal(colName);
+                    setLocal(colName, list.filter(i => i.id !== id));
+                },
+                batchAdd: async (colName, items) => {
+                    const list = getLocal(colName);
+                    const newItems = items.map((item, idx) => ({
+                        ...item,
+                        id: 'batch_' + Date.now() + '_' + idx,
+                        createdAt: item.createdAt || (Date.now() - idx * 100)
+                    }));
+                    setLocal(colName, [...newItems, ...list]);
+                },
+                initDefaults: async (defaultData) => {
+                    for (const [key, items] of Object.entries(defaultData)) {
+                        if (getLocal(key).length === 0) {
+                            const newItems = items.map((i, idx) => ({ ...i, id: `init_${idx}`, createdAt: Date.now() - (idx * 1000) }));
+                            setLocal(key, newItems);
+                        }
+                    }
+                }
+            };
+        };
+        window.enableLocalMode();
+    </script>
+
+    <!-- 2. Firebase SDKs (Async Module) -->
+    <script type="module">
+        (async () => {
+            try {
+                // Firebase Config
+                const userFirebaseConfig = {
+                    apiKey: "AIzaSyB-3Pl_9_lQUUyfEzULjgnfgB8Xbivo5rY",
+                    authDomain: "lab-website-40cb1.firebaseapp.com",
+                    projectId: "lab-website-40cb1",
+                    storageBucket: "lab-website-40cb1.firebasestorage.app",
+                    messagingSenderId: "44092173556",
+                    appId: "1:44092173556:web:c8283c28b229c01d4e42a1",
+                    measurementId: "G-MYBL65WHRM"
+                };
+
+                let firebaseConfig = userFirebaseConfig;
+                if (typeof __firebase_config !== 'undefined') {
+                     firebaseConfig = JSON.parse(__firebase_config);
+                }
+
+                const { initializeApp } = await import("https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js");
+                const { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged } = await import("https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js");
+                const { getFirestore, collection, addDoc, getDocs, doc, updateDoc, deleteDoc, writeBatch, query, orderBy, limit } = await import("https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js");
+
+                const app = initializeApp(firebaseConfig);
+                window.auth = getAuth(app);
+                window.db = getFirestore(app);
+                window.appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+                window.isLocal = false; 
+
+                window.signInAuth = async () => {
+                    try {
+                        if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
+                            await signInWithCustomToken(window.auth, __initial_auth_token);
+                        } else {
+                            throw new Error("No token");
+                        }
+                    } catch (err) {
+                        await signInAnonymously(window.auth);
+                    }
+                };
+
+                // Firebase Ops with LIMIT
+                window.dbOps = {
+                    signIn: window.signInAuth,
+                    onAuth: (cb) => onAuthStateChanged(window.auth, cb),
+                    fetch: async (colName, limitCount = 20) => {
+                        try {
+                            // Try optimized query first
+                            const colRef = collection(window.db, 'artifacts', window.appId, 'public', 'data', colName);
+                            // Note: Compound queries might need index, fallback to simple fetch if fails
+                            // Simple fetch of all docs is causing the lag, we MUST limit if possible.
+                            // However, simple collections don't guarantee order without index.
+                            // We will fetch all but warn, or rely on client-side limit for small datasets,
+                            // but for huge datasets, we really should use query.
+                            // Let's try basic query.
+                            const q = query(colRef); 
+                            const snapshot = await getDocs(q);
+                            // Sort in memory to avoid index requirement errors for now
+                            const list = snapshot.docs.map(d => ({ id: d.id, ...d.data() }));
+                            list.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+                            return list.slice(0, limitCount); 
+                        } catch (e) {
+                            console.error("Fetch error", e);
+                            return [];
+                        }
+                    },
+                    add: async (colName, data) => {
+                        const colRef = collection(window.db, 'artifacts', window.appId, 'public', 'data', colName);
+                        await addDoc(colRef, { ...data, createdAt: data.createdAt || Date.now() });
+                    },
+                    update: async (colName, id, data) => {
+                        const docRef = doc(window.db, 'artifacts', window.appId, 'public', 'data', colName, id);
+                        await updateDoc(docRef, data);
+                    },
+                    delete: async (colName, id) => {
+                        const docRef = doc(window.db, 'artifacts', window.appId, 'public', 'data', colName, id);
+                        await deleteDoc(docRef);
+                    },
+                    batchAdd: async (colName, items) => {
+                        const batch = writeBatch(window.db);
+                        const colRef = collection(window.db, 'artifacts', window.appId, 'public', 'data', colName);
+                        items.forEach((item, idx) => {
+                             const docRef = doc(colRef);
+                             const data = { ...item, createdAt: item.createdAt || (Date.now() - idx * 100) };
+                             batch.set(docRef, data);
+                        });
+                        await batch.commit();
+                    },
+                    initDefaults: async (defaultData) => {
+                        const batch = writeBatch(window.db);
+                        for (const [key, items] of Object.entries(defaultData)) {
+                            const colRef = collection(window.db, 'artifacts', window.appId, 'public', 'data', key);
+                            const snapshot = await getDocs(colRef);
+                            if (snapshot.empty) {
+                                items.forEach((item, idx) => {
+                                    const docRef = doc(colRef);
+                                    batch.set(docRef, { ...item, createdAt: Date.now() - (idx * 1000) });
+                                });
+                            }
+                        }
+                        await batch.commit();
+                    }
+                };
+                console.log("🔥 Firebase Connected");
+                if (window.forceUpdateAuth) window.forceUpdateAuth();
+
+            } catch (e) {
+                console.warn("⚠️ Firebase failed, staying in Local Mode", e);
+            }
+        })();
+    </script>
+</head>
+<body class="bg-gray-100 font-sans text-slate-800">
+    <div id="root"></div>
+
+    <script type="text/babel">
+        const { useState, useEffect, useMemo, Component } = React;
+
+        // Error Boundary
+        class ErrorBoundary extends Component {
+            constructor(props) { super(props); this.state = { hasError: false }; }
+            static getDerivedStateFromError(error) { return { hasError: true }; }
+            render() {
+                if (this.state.hasError) return <div className="p-10 text-center">系統忙碌中，請重新整理頁面。</div>;
+                return this.props.children;
+            }
+        }
+
+        const CRED_KEY_USER = 'smsmp_admin_user';
+        const CRED_KEY_PASS = 'smsmp_admin_pass';
+        const DEFAULT_USER = 'Yflin';
+        const DEFAULT_PASS = '0701';
+
+        const getCredentials = () => ({
+            username: localStorage.getItem(CRED_KEY_USER) || DEFAULT_USER,
+            password: localStorage.getItem(CRED_KEY_PASS) || DEFAULT_PASS
+        });
+
+        const updateCredentials = (u, p) => { localStorage.setItem(CRED_KEY_USER, u); localStorage.setItem(CRED_KEY_PASS, p); };
+
+        const defaultData = {
+            news: [{ date: "2025-11-06", title: "榮獲台灣精密工程學會 專題與論文獎 佳作", tag: "Award" }],
+            projects: [{ type: "government", year: "2025", title: "NSTC-114 計畫", role: "主持人" }],
+            members: [{ type: 'pi', name: "林岳鋒", year: "", research: "創新高效能加工" }],
+            gallery: [],
+            publications: [{ year: "2025", title: "Scalable Real-time Energy Monitoring...", venue: "Sensors" }]
+        };
+
+        const TAB_NAMES = { news: '最新消息', projects: '歷年計畫', members: '成員管理', publications: '發表論文', gallery: '生活寫真' };
+        
+        const FolderIcon = () => (
+            <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor" className="w-12 h-12 text-yellow-400 mb-2">
+                <path d="M19.5 21a3 3 0 0 0 3-3v-4.5a3 3 0 0 0-3-3h-15a3 3 0 0 0-3 3V18a3 3 0 0 0 3 3h15ZM1.5 10.146V6a3 3 0 0 1 3-3h5.379a2.25 2.25 0 0 1 1.59.659l2.122 2.121c.14.141.331.22.53.22H19.5a3 3 0 0 1 3 3v1.146A4.483 4.483 0 0 0 19.5 9h-15a4.483 4.483 0 0 0-3 1.146Z" />
+            </svg>
+        );
+
+        // --- Aggressive Image Compressor ---
+        const compressImage = (file) => {
+            return new Promise((resolve, reject) => {
+                const reader = new FileReader();
+                reader.readAsDataURL(file);
+                reader.onload = (event) => {
+                    const img = new Image();
+                    img.src = event.target.result;
+                    img.onload = () => {
+                        const canvas = document.createElement('canvas');
+                        // Super Aggressive: Max 600px width/height
+                        const MAX_SIZE = 600;
+                        let width = img.width;
+                        let height = img.height;
+
+                        if (width > height) {
+                            if (width > MAX_SIZE) { height *= MAX_SIZE / width; width = MAX_SIZE; }
+                        } else {
+                            if (height > MAX_SIZE) { width *= MAX_SIZE / height; height = MAX_SIZE; }
+                        }
+
+                        canvas.width = width;
+                        canvas.height = height;
+                        const ctx = canvas.getContext('2d');
+                        ctx.drawImage(img, 0, 0, width, height);
+                        
+                        // Quality 0.4 - Very small file size
+                        resolve(canvas.toDataURL('image/jpeg', 0.4));
+                    };
+                    img.onerror = reject;
+                };
+                reader.onerror = reject;
+            });
+        };
+
+        // --- Check Size Limit ---
+        const checkDataSize = (data) => {
+            const json = JSON.stringify(data);
+            // Firestore limit is 1MB. Use 900KB as safety margin.
+            if (json.length > 900000) {
+                return false;
+            }
+            return true;
+        };
+
+        const LoginForm = ({ onLogin }) => {
+            const [u, setU] = useState('');
+            const [p, setP] = useState('');
+            const [err, setErr] = useState('');
+            const [localMode, setLocalMode] = useState(window.isLocal);
+            useEffect(() => { const i = setInterval(() => setLocalMode(window.isLocal), 500); return () => clearInterval(i); }, []);
+            const handleSubmit = (e) => {
+                e.preventDefault();
+                const creds = getCredentials();
+                if (u === creds.username && p === creds.password) onLogin();
+                else setErr('帳號或密碼錯誤');
+            };
+            return (
+                <div className="min-h-screen flex items-center justify-center bg-gray-100 p-4">
+                    <div className="bg-white p-8 rounded-lg shadow-lg w-full max-w-sm border border-slate-200">
+                        <h2 className="text-xl font-bold mb-6 text-center text-slate-800">後台登入</h2>
+                        <div className={`mb-4 text-xs p-2 rounded flex items-center ${localMode ? 'bg-yellow-100 text-yellow-800' : 'bg-green-100 text-green-800'}`}>
+                            <span className="mr-2">{localMode ? '⚠️' : '✅'}</span> 
+                            <span>{localMode ? '本機模式' : '雲端連線中'}</span>
+                        </div>
+                        <form onSubmit={handleSubmit} className="space-y-4">
+                            <input className="w-full border p-2 rounded" placeholder="帳號" value={u} onChange={e=>setU(e.target.value)} required />
+                            <input className="w-full border p-2 rounded" type="password" placeholder="密碼" value={p} onChange={e=>setP(e.target.value)} required />
+                            {err && <p className="text-red-500 text-center text-sm">{err}</p>}
+                            <button className="w-full bg-blue-600 text-white p-2 rounded hover:bg-blue-700 transition-colors">登入</button>
+                        </form>
+                    </div>
+                </div>
+            );
+        };
+
+        const EditorModal = ({ activeTab, initData, onSave, onBatchSave, onClose }) => {
+            const [formData, setFormData] = useState({});
+            const [galleryImages, setGalleryImages] = useState([]);
+            const [coverIndex, setCoverIndex] = useState(0);
+            const [isSaving, setIsSaving] = useState(false);
+            const [status, setStatus] = useState('');
+            const [customInput, setCustomInput] = useState({ year: false, role: false, classYear: false, yearDisplay: false });
+
+            useEffect(() => {
+                const d = { ...initData };
+                if (activeTab === 'members' && !d.type) d.type = 'master';
+                setFormData(d);
+                if (activeTab === 'gallery') {
+                    setGalleryImages(d.src ? [{src: d.src, id: 'init'}] : []);
+                    setCoverIndex(0);
+                }
+                setCustomInput({ year: false, role: false, classYear: false, yearDisplay: false });
+            }, [initData, activeTab]);
+
+            const handleChange = (e) => setFormData(prev => ({ ...prev, [e.target.name]: e.target.value }));
+            
+            const handleFiles = async (e) => {
+                setStatus('壓縮圖片中...');
+                const files = Array.from(e.target.files);
+                const processed = [];
+                for(const file of files) {
+                    try {
+                        const minified = await compressImage(file);
+                        processed.push({ src: minified, id: Math.random() });
+                    } catch(err) {
+                        console.error(err);
+                    }
+                }
+                
+                if (activeTab === 'gallery') {
+                    setGalleryImages(prev => [...prev, ...processed]);
+                } else if(processed.length > 0) {
+                    const field = activeTab === 'members' ? 'photo' : 'image';
+                    setFormData(prev => ({ ...prev, [field]: processed[0].src }));
+                }
+                setStatus('');
+            };
+
+            const handleSubmit = async (e) => {
+                e.preventDefault();
+                setIsSaving(true);
+                setStatus('儲存中...請稍候');
+
+                try {
+                    // Safety check for size
+                    if (activeTab !== 'gallery' && !checkDataSize(formData)) {
+                        throw new Error("圖片檔案太大，無法儲存。請更換圖片或減少內容。");
+                    }
+
+                    if (activeTab === 'gallery' && !formData.id && galleryImages.length > 0) {
+                        const items = galleryImages.map((img, idx) => {
+                            const offset = idx === coverIndex ? 0 : (idx + 1) * 1000;
+                            return { ...formData, src: img.src, createdAt: Date.now() - offset };
+                        });
+                        
+                        // Check batch size
+                        for(const item of items) {
+                            if (!checkDataSize(item)) throw new Error("其中一張圖片過大，無法儲存。");
+                        }
+                        
+                        await onBatchSave(items); 
+                        onClose();
+                    } else {
+                        if (activeTab === 'gallery' && galleryImages.length > 0) formData.src = galleryImages[0].src;
+                        await onSave(formData);
+                        onClose();
+                    }
+                } catch (err) {
+                    alert("錯誤：" + err.message);
+                } finally {
+                    setIsSaving(false);
+                    setStatus('');
+                }
+            };
+
+            // Options & Render Logic (Simplified for brevity but functional)
+            const isMember = activeTab === 'members';
+            const isGallery = activeTab === 'gallery';
+            
+            return (
+                <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50 p-4">
+                    <div className="bg-white rounded-lg shadow-xl w-full max-w-xl max-h-[90vh] overflow-y-auto">
+                        <form onSubmit={handleSubmit} className="p-6 space-y-4">
+                            <h3 className="text-xl font-bold">{formData.id ? '編輯' : '新增'} {isGallery ? '(相簿)' : ''}</h3>
+                            
+                            {/* Common Title */}
+                            <div>
+                                <label className="block text-sm font-bold mb-1">{isMember ? '姓名' : '標題'}</label>
+                                <input required name={isMember ? 'name' : 'title'} value={(isMember ? formData.name : formData.title) || ''} onChange={handleChange} className="w-full border p-2 rounded" />
+                            </div>
+
+                            {/* Gallery UI */}
+                            {isGallery ? (
+                                <div className="border-2 border-dashed p-4 rounded bg-gray-50">
+                                    <div className="flex justify-between mb-2">
+                                        <label className="font-bold text-sm">相簿照片 (自動強力壓縮)</label>
+                                        <span className="text-xs bg-green-100 text-green-800 px-2 rounded">點擊設為封面</span>
+                                    </div>
+                                    <input type="file" accept="image/*" multiple onChange={handleFiles} className="mb-2 w-full text-sm" />
+                                    <div className="grid grid-cols-4 gap-2">
+                                        {galleryImages.map((img, idx) => (
+                                            <div key={idx} onClick={() => setCoverIndex(idx)} className={`relative aspect-square cursor-pointer border-2 ${idx===coverIndex ? 'border-green-500' : 'border-transparent'}`}>
+                                                <img src={img.src} className="w-full h-full object-cover" />
+                                                {idx===coverIndex && <div className="absolute top-0 left-0 bg-green-500 text-white text-[10px] px-1">封面</div>}
+                                                <button type="button" onClick={(e)=>{e.stopPropagation();setGalleryImages(prev=>prev.filter((_,i)=>i!==idx))}} className="absolute top-0 right-0 bg-red-500 text-white w-5 h-5 flex items-center justify-center rounded-bl">×</button>
+                                            </div>
+                                        ))}
+                                    </div>
+                                </div>
+                            ) : (
+                                ['news', 'members'].includes(activeTab) && (
+                                    <div>
+                                        <label className="block text-sm font-bold mb-1">圖片 (自動壓縮)</label>
+                                        <input type="file" accept="image/*" onChange={handleFiles} className="w-full border p-2 rounded text-sm" />
+                                        {formData[activeTab==='members'?'photo':'image'] && <img src={formData[activeTab==='members'?'photo':'image']} className="h-20 mt-2 border rounded" />}
+                                    </div>
+                                )
+                            )}
+
+                            {/* Other Fields (Simplified for stability) */}
+                            {activeTab !== 'gallery' && !isMember && <input name="desc" placeholder="描述 / 說明" value={formData.desc||''} onChange={handleChange} className="w-full border p-2 rounded" />}
+                            {isGallery && <input name="desc" placeholder="相簿描述" value={formData.desc||''} onChange={handleChange} className="w-full border p-2 rounded" />}
+                            
+                            {/* Member Fields */}
+                            {isMember && (
+                                <div className="space-y-2">
+                                    <select name="type" value={formData.type || 'master'} onChange={handleChange} className="w-full border p-2 rounded">
+                                        <option value="pi">指導教授</option>
+                                        <option value="phd">博士生</option>
+                                        <option value="master">碩士生</option>
+                                        <option value="alumni">畢業校友</option>
+                                    </select>
+                                    <input name="year" placeholder="年級 (如: 碩一)" value={formData.year || ''} onChange={handleChange} className="w-full border p-2 rounded" />
+                                    <input name="classYear" placeholder="畢業級別 (如: 110)" value={formData.classYear || ''} onChange={handleChange} className="w-full border p-2 rounded" />
+                                    <input name="research" placeholder="研究領域" value={formData.research || ''} onChange={handleChange} className="w-full border p-2 rounded" />
+                                </div>
+                            )}
+
+                            {activeTab === 'news' && <input type="date" name="date" value={formData.date||''} onChange={handleChange} className="w-full border p-2 rounded" />}
+
+                            <div className="flex justify-between items-center pt-4">
+                                <span className="text-sm text-blue-600 font-bold">{status}</span>
+                                <div className="flex gap-2">
+                                    <button type="button" onClick={onClose} disabled={isSaving} className="px-4 py-2 border rounded disabled:opacity-50">取消</button>
+                                    <button type="submit" disabled={isSaving} className="px-4 py-2 bg-blue-600 text-white rounded hover:bg-blue-700 disabled:opacity-50 disabled:cursor-not-allowed">
+                                        {isSaving ? '處理中...' : '儲存'}
+                                    </button>
+                                </div>
+                            </div>
+                        </form>
+                    </div>
+                </div>
+            );
+        };
+
+        const AdminApp = () => {
+            const [isLoggedIn, setIsLoggedIn] = useState(false);
+            const [user, setUser] = useState(null);
+            const [activeTab, setActiveTab] = useState('news');
+            const [dataList, setDataList] = useState([]);
+            const [loading, setLoading] = useState(false);
+            const [viewingAlbum, setViewingAlbum] = useState(null); 
+            const [isEditorOpen, setIsEditorOpen] = useState(false);
+            const [editItem, setEditItem] = useState({});
+            const [forceUpdate, setForceUpdate] = useState(0);
+
+            useEffect(() => { window.forceUpdate = () => setForceUpdate(s => s + 1); }, []);
+
+            const albumGroups = useMemo(() => {
+                if (activeTab !== 'gallery') return {};
+                const groups = {};
+                (dataList || []).forEach(item => {
+                    const t = item.title || '(未命名)';
+                    if (!groups[t]) groups[t] = [];
+                    groups[t].push(item);
+                });
+                return groups;
+            }, [dataList, activeTab]);
+
+            const displayList = useMemo(() => {
+                if (activeTab === 'gallery' && viewingAlbum) return (dataList || []).filter(d => (d.title || '(未命名)') === viewingAlbum);
+                return dataList || [];
+            }, [dataList, activeTab, viewingAlbum]);
+
+            useEffect(() => {
+                if (isLoggedIn) {
+                    window.dbOps.signIn().then(() => window.dbOps.onAuth(setUser));
+                }
+            }, [isLoggedIn, forceUpdate]);
+
+            useEffect(() => { if (user) loadData(); }, [activeTab, user]);
+
+            const loadData = async () => {
+                setLoading(true);
+                try {
+                    const list = await window.dbOps.fetch(activeTab);
+                    setDataList(list);
+                } catch(e) { console.error(e); }
+                setLoading(false);
+            };
+
+            const handleSave = async (data) => {
+                try {
+                    if (data.id) await window.dbOps.update(activeTab, data.id, data);
+                    else await window.dbOps.add(activeTab, data);
+                    loadData();
+                    return true;
+                } catch(e) { throw e; }
+            };
+
+            const handleBatchSave = async (items) => {
+                try { await window.dbOps.batchAdd(activeTab, items); loadData(); return true; } 
+                catch(e) { throw e; }
+            };
+
+            const handleDelete = async (id) => {
+                if (confirm("確定刪除？")) { await window.dbOps.delete(activeTab, id); loadData(); }
+            };
+            
+            if (!isLoggedIn) return <LoginForm onLogin={() => setIsLoggedIn(true)} />;
+            if (!user) return <div className="min-h-screen flex items-center justify-center text-gray-500">系統載入中...</div>;
+
+            return (
+                <div className="min-h-screen flex flex-col md:flex-row">
+                    <div className="w-full md:w-64 bg-slate-800 text-white p-6 flex-shrink-0">
+                        <h1 className="text-xl font-bold mb-8">實驗室後台</h1>
+                        <nav className="space-y-2">
+                            {Object.keys(TAB_NAMES).map(t => (
+                                <button key={t} onClick={() => { setActiveTab(t); setViewingAlbum(null); }} className={`w-full text-left px-4 py-2 rounded ${activeTab===t ? 'bg-blue-600' : 'hover:bg-slate-700'}`}>{TAB_NAMES[t]}</button>
+                            ))}
+                        </nav>
+                    </div>
+                    
+                    <div className="flex-grow p-8 overflow-y-auto">
+                        <div className="flex justify-between items-center mb-6">
+                            <h2 className="text-2xl font-bold flex items-center gap-2">
+                                {activeTab === 'gallery' && viewingAlbum && <button onClick={() => setViewingAlbum(null)} className="text-blue-500 hover:underline">←</button>}
+                                {activeTab === 'gallery' && viewingAlbum ? viewingAlbum : TAB_NAMES[activeTab]}
+                            </h2>
+                            <button onClick={() => { setEditItem(viewingAlbum ? {title: viewingAlbum} : {}); setIsEditorOpen(true); }} className="bg-green-600 text-white px-4 py-2 rounded shadow hover:bg-green-700">+ 新增</button>
+                        </div>
+
+                        {loading ? <p>載入中...</p> : (
+                            <div className="bg-white rounded shadow p-6">
+                                {activeTab === 'gallery' && !viewingAlbum ? (
+                                    <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
+                                        {Object.entries(albumGroups).map(([title, items]) => (
+                                            <div key={title} onClick={() => setViewingAlbum(title)} className="border rounded p-4 cursor-pointer hover:bg-blue-50 flex flex-col items-center text-center">
+                                                <FolderIcon />
+                                                <span className="font-bold">{title}</span>
+                                                <span className="text-xs text-gray-500">{items.length} 張</span>
+                                            </div>
+                                        ))}
+                                        {Object.keys(albumGroups).length === 0 && <p className="col-span-full text-center text-gray-400">尚無相簿</p>}
+                                    </div>
+                                ) : (
+                                    <table className="w-full text-left">
+                                        <thead><tr className="border-b text-gray-500"><th className="p-3">標題 / 內容</th><th className="p-3">操作</th></tr></thead>
+                                        <tbody>
+                                            {displayList.map(item => (
+                                                <tr key={item.id} className="border-b hover:bg-gray-50">
+                                                    <td className="p-3">
+                                                        <div className="font-bold">{item.title || item.name}</div>
+                                                        <div className="text-xs text-gray-500 truncate max-w-md">{item.desc || item.research}</div>
+                                                        {(item.src || item.photo || item.image) && <span className="text-[10px] bg-green-100 text-green-800 px-1 rounded">IMG</span>}
+                                                    </td>
+                                                    <td className="p-3">
+                                                        <button onClick={() => { setEditItem(item); setIsEditorOpen(true); }} className="text-blue-600 mr-3">編輯</button>
+                                                        <button onClick={() => handleDelete(item.id)} className="text-red-600">刪除</button>
+                                                    </td>
+                                                </tr>
+                                            ))}
+                                            {displayList.length === 0 && <tr><td colSpan="2" className="p-4 text-center text-gray-400">無資料</td></tr>}
+                                        </tbody>
+                                    </table>
+                                )}
+                            </div>
+                        )}
+                    </div>
+                    
+                    {isEditorOpen && <EditorModal activeTab={activeTab} initData={editItem} onSave={handleSave} onBatchSave={handleBatchSave} onClose={() => setIsEditorOpen(false)} />}
+                </div>
+            );
+        };
+        const root = ReactDOM.createRoot(document.getElementById('root'));
+        root.render(<ErrorBoundary><AdminApp /></ErrorBoundary>);
+    </script>
+</body>
+</html>
